@@ -504,7 +504,9 @@ def build(read: Path, track: int, *, video_audio: Path | None, song_audio: Path 
     if not 1 <= track <= len(tracks):
         raise PracticeError(f"트랙 {track} 이 없습니다 (이 영상은 {len(tracks)}트랙).")
     tinfo = tracks[track - 1]
-    pads = phase_pads(sheet["bars"])
+    # a reading that already timed every bar and column (``practice.strip``: the phases are fractions of the bar's time)
+    exact = doc.get("timing") == "exact"
+    pads = (0.0, 0.0) if exact else phase_pads(sheet["bars"])
     out_cache = (dest_root or root()) / song_id(read, track) / "cursor.json"
     sbars = unpad(sheet["bars"], pads)
     times = bar_times(sbars, tinfo["bars"])
@@ -540,7 +542,11 @@ def build(read: Path, track: int, *, video_audio: Path | None, song_audio: Path 
     # in 0.5 s steps), then one lead for the whole video - coarse from the pitches (chroma: bars are told apart, which
     # onsets cannot do in a repeating strum), fine from the onsets within +-FINE_S (less than half an 8th at 190 bpm)
     cursor_times, cursor_info = None, None
-    if video_file is not None:
+    if exact:
+        cursor_times = [float(b["t"]) for b in tinfo["bars"]] + [float(tinfo.get("end_s") or tinfo["bars"][-1]["t"] + 2.0)]
+        cursor_info = {"by": "strip", "bars_seen": len(sbars), "samples": doc.get("frames"),
+                       "bar_s": round(float(np.median(np.diff(cursor_times))), 4)}
+    elif video_file is not None:
         cursor_times, cursor_info, samples = _cursor_times(video_file, out_cache, len(sbars), pads)
         if cursor_times is not None:
             # every column's place in its bar from when the cursor passed it (the drawn spacing is not the rhythm's,

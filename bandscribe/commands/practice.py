@@ -47,9 +47,37 @@ def _find_job(key: str) -> str:
 def _clean_title(title: str) -> str:
     import re
 
-    t = re.sub(r"[【\[]\s*(TAB|Tab|tab|TABS?)\s*[】\]]", "", title)
+    t = re.sub(r"[【\[][^】\]]*(TAB|Tab|tab)[^】\]]*[】\]]", "", title)  # 【TAB】, 【TAB譜】, [TAB]
     t = re.sub(r"[【\[][^】\]]*(Cover|cover|COVER)[^】\]]*[】\]]", "", t)
+    t = re.sub(r"(ギター|ベース)?\s*弾いてみた|(Guitar|Bass)\s+(Cover|Playthrough)", "", t, flags=re.I)
     return " ".join(t.split()) or title
+
+
+def _strip_read(source: str, strings: int, overrides: list[str] | None, out: Console) -> None:
+    """Read a tab-strip video with ``practice.strip`` into ``tabvid read`` files (``timing: exact``)."""
+    import time as _time
+
+    from bandscribe import config
+    from bandscribe.practice import strip as ST
+    from bandscribe.tabvid import fetch as F
+
+    vid = F.video_id(source) or source
+    vdir = F.root() / "videos"
+    video = next((q for q in sorted(vdir.glob(f"{vid}.*")) if q.suffix.lower() in (".mp4", ".webm", ".mkv")), None)         if vdir.is_dir() else None
+    if video is None:
+        out.print("영상을 받습니다 …")
+        video = F.download(vid, config.load_config(overrides=overrides or ()))
+    out.print("탭 띠를 읽습니다 (분홍 마디로 순서, 빨간 음으로 시각; 몇 분 걸림) …")
+    t0 = _time.time()
+    res = ST.read_video(video)
+    if not res["bars"]:
+        _fail("탭 띠를 찾지 못했습니다 (분홍으로 칠한 마디가 없음).")
+    ST.write_read(res, vid, F.root() / "read", strings)
+    timed = sum(c is not None for b in res["bars"] for c in b["col_t"])
+    cols = sum(len(b["cols"]) for b in res["bars"])
+    low = sum(b["agree"] < 0.5 for b in res["bars"])
+    out.print(f"탭 띠: {len(res['bars'])}마디 · 음 묶음 {cols}개 중 빨간 음으로 시각 {timed}개 · 판독 갈린 마디 {low}개 "
+              f"({_time.time() - t0:.0f}초)")
 
 
 def add_cmd(
@@ -60,6 +88,7 @@ def add_cmd(
     tuning: Annotated[str | None, typer.Option("--tuning", help='튜닝: "E A D G B E", "-1"(반음 내림) 등. 기본 표준')] = None,
     title: Annotated[str | None, typer.Option("--title", help="곡 이름(기본: 영상 제목)")] = None,
     no_song: Annotated[bool, typer.Option("--no-song", help="원곡 없이 영상 소리만")] = False,
+    strip: Annotated[bool, typer.Option("--strip", help="탭 띠 영상(연주 영상 아래 얇은 탭 띠, 분홍 마디·빨간 음)을 전용 판독기로 읽는다")] = False,
     config_overrides: Annotated[list[str] | None, typer.Option("--set", help="설정 덮어쓰기 key=value")] = None,
 ) -> None:
     from bandscribe import config, paths
@@ -67,6 +96,8 @@ def add_cmd(
     from bandscribe.tabvid import fetch as F
 
     out = Console(highlight=False)
+    if strip:
+        _strip_read(source, strings, config_overrides, out)
     read = _find_read(source, strings)
     vid = read.name.rsplit("_n", 1)[0]
     doc = json.loads(read.read_text(encoding="utf-8"))
@@ -111,7 +142,7 @@ def add_cmd(
     vdir = F.root() / "videos"
     video_file = next((q for q in sorted(vdir.glob(f"{vid}.*")) if q.suffix.lower() in (".mp4", ".webm", ".mkv")),
                       None) if vdir.is_dir() else None
-    if video_file is not None:
+    if video_file is not None and doc.get("timing") != "exact":
         out.print("영상의 재생 커서를 따라갑니다 … (처음 한 번, 1분쯤)")
     try:
         meta = B.build(read, track, video_audio=video_audio, song_audio=song_audio, alignment=alignment,
@@ -131,7 +162,8 @@ def add_cmd(
     cu = tm.get("cursor") or {}
     if cu and not cu.get("why"):
         mt = tm.get("meter_from_cursor") or []
-        out.print(f"  마디 시각: [bold]영상의 재생 커서[/]에서 ({cu['bars_seen']}마디, 프레임 {cu['samples']}장, "
+        src_name = "탭 띠의 분홍 마디 · 빨간 음" if cu.get("by") == "strip" else "영상의 재생 커서"
+        out.print(f"  마디 시각: [bold]{src_name}[/]에서 ({cu['bars_seen']}마디, 프레임 {cu['samples']}장, "
                   f"마디 길이 {cu['bar_s']}초" + (f", 박자 고침 {', '.join(f'{b}마디 {n}/4' for b, n in mt)}" if mt else "")
                   + f") · 탭 판정 {meta['quality']}")
     elif cu.get("why"):

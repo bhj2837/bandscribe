@@ -217,3 +217,56 @@ def test_cursor_bar_starts_from_bar_changes():
     assert info["bars_seen"] == 12 and starts is not None
     assert np.allclose(starts[:12], [start0 + k * D for k in range(12)], atol=0.06)
     assert C.bar_starts(samples, 20, (0.12, 0.02))[0] is None  # the cursor went through 12 bars, not 20
+
+
+def _strip_frame():
+    """A frame like a tab-strip video: faint tab lines, bold fret digits, the first bar shaded pink with its last
+    column red, small red bar numbers above the bar lines."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    from bandscribe.tabvid import glyphs as G
+
+    w, h = 1000, 300
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    fonts = sorted(G.font_dir().glob("arialbd.ttf")) or sorted(G.font_dir().glob("*.ttf"))
+    big = ImageFont.truetype(str(fonts[0]), 22)
+    small = ImageFont.truetype(str(fonts[0]), 13)
+    lines = [100 + 20 * i for i in range(6)]
+    xs = [10, 330, 650, 970]
+    d.rectangle([xs[0] + 1, 60, xs[1] - 1, 240], fill=(255, 228, 230))
+    for y in lines:
+        d.line([(0, y), (w, y)], fill=(238, 238, 238), width=1)
+    for x in xs:
+        d.line([(x, lines[0]), (x, lines[-1])], fill=(150, 150, 150), width=1)
+    for j, x in enumerate(xs[:-1]):
+        d.text((x + 3, 76), str(15 + j), font=small, fill=(200, 30, 30))
+        for c in range(4):
+            cx = x + 40 + 70 * c
+            colour = (200, 30, 30) if (j == 0 and c == 3) else (60, 60, 60)
+            d.text((cx, lines[3]), "5", font=big, fill=colour, anchor="mm")
+            d.text((cx, lines[4]), "10" if j == 2 else "6", font=big, fill=colour, anchor="mm")
+    return np.asarray(img)
+
+
+def test_strip_frame_reading():
+    from bandscribe.practice import strip as ST
+
+    fr = ST.read_frame(_strip_frame())
+    assert fr is not None and fr["shaded"] == 0
+    assert [b["cols"] for b in fr["bars"][:2]] == [[[(4, "5"), (5, "6")]] * 4] * 2
+    assert fr["bars"][2]["cols"] == [[(4, "5"), (5, "10")]] * 4
+    pink, red = ST.masks(_strip_frame())
+    gray = ST.gray_of(_strip_frame(), pink, red)
+    lines, xs, sp = ST.staff(gray)
+    assert ST.slot_numbers(gray, lines, xs, sp) == 15
+
+
+def test_strip_column_fractions_and_edge():
+    from bandscribe.practice import strip as ST
+
+    bar = {"t": 10.0, "end": 12.0, "phases": [0.1, 0.35, 0.6, 0.85], "col_t": [10.0, 10.5, None, 11.9]}
+    fr = ST._col_fracs(bar)  # 11.9 is far off the line through the others (a late red at a strip turn)
+    assert fr[0] == 0.0 and abs(fr[1] - 0.25) < 0.01 and abs(fr[2] - 0.5) < 0.05 and abs(fr[3] - 0.75) < 0.05
+    assert ST.close_right([10, 330, 650], 1000) == [10, 330, 650, 970]
+    assert ST.close_right([10, 330, 650, 970], 1000) == [10, 330, 650, 970]
