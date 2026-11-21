@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 # Command modules owned by the M1a/M2 work packages (M1_M2_SPEC 1.7), loaded lazily by _RootGroup.
 OPTIONAL_COMMANDS: tuple[str, ...] = ("run", "view", "refresh", "library", "backup", "bench", "eval", "tabvid", "gt",
-                                     "data", "models")
+                                     "data", "models", "practice")
 
 
 class _RootGroup(TyperGroup):

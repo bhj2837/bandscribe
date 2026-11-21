@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}} · 연습</title>
+<style>
+  :root { --bg: #fafafa; --fg: #222; --muted: #666; --line: #ddd; --panel: #fff; --accent: #1a5fb4; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1b1b1b; --fg: #ddd; --muted: #999; --line: #3a3a3a; --panel: #232323; --accent: #8ab4f8; }
+  }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; font: 14px system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; flex: 1 1 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header a { color: var(--accent); text-decoration: none; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg);
+           color: var(--fg); cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #play { min-width: 104px; font-weight: 600; }
+  .grp { display: inline-flex; align-items: center; gap: 6px; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg label { padding: 5px 12px; cursor: pointer; user-select: none; }
+  .seg input { display: none; }
+  .seg input:checked + span { color: var(--accent); font-weight: 600; }
+  .seg label:has(input:disabled) { opacity: 0.45; cursor: default; }
+  input[type=range] { width: 140px; }
+  .val { min-width: 48px; font-variant-numeric: tabular-nums; }
+  #time { font-variant-numeric: tabular-nums; color: var(--muted); }
+  #status { color: var(--muted); font-size: 12px; flex: 1 1 100%; }
+  #viewport { flex: 1; overflow: auto; position: relative; outline: none; }
+  #at { margin: 8px auto; max-width: 1400px; background: #fff; }
+  .at-cursor-bar { background: rgba(26, 95, 180, 0.12); }
+  .at-cursor-beat { background: rgba(26, 95, 180, 0.75); width: 3px; }
+  .at-highlight * { fill: #1a5fb4; stroke: #1a5fb4; }
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="/practice" title="연습 곡 목록">←</a> {{TITLE}}</h1>
+  <button id="play" disabled>▶ 재생</button>
+  <span id="time">0:00 / 0:00</span>
+  <span class="grp">소리
+    <span class="seg" id="srcs"></span>
+  </span>
+  <span class="grp" title="느리게 재생해도 음높이는 그대로 (- / + 키)">속도
+    <input id="rate" type="range" min="50" max="100" step="5" value="100"><span class="val" id="rateVal">100%</span>
+  </span>
+  <span class="grp" title="커서가 소리보다 앞서면 오른쪽(+)으로, 늦으면 왼쪽으로. 곡·소리마다 기억합니다">싱크
+    <input id="offset" type="range" min="-1500" max="1500" step="25" value="0"><span class="val" id="offVal">0ms</span>
+    <button id="offReset" title="싱크 보정을 0으로">0</button>
+  </span>
+  <span id="status"></span>
+</header>
+<div id="viewport" tabindex="0"><div id="at"></div></div>
+<script src="/alphatab/alphaTab.min.js"></script>
+<script type="module">
+import { Engine } from "/static/engine.js";
+
+// One score on the tab video's timeline (its \sync points); the sound plays on its own timeline and is converted to
+// video time before the cursor moves (bandscribe.practice.build). Switching the sound reloads the page at the same
+// place, with a fresh engine.
+const $ = (id) => document.getElementById(id);
+const fmt = (s) => { s = Math.max(0, s || 0); return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`; };
+const store = { get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch { return d; } },
+                set(k, v) { try { localStorage.setItem(k, String(v)); } catch { /* private window */ } } };
+
+const meta = await (await fetch("meta.json")).json();
+const params = new URLSearchParams(location.search);
+const ids = Object.keys(meta.sources);
+let src = params.get("src");
+if (!meta.sources[src]) src = store.get(`pr-src-${meta.id}`, ids[0]);
+if (!meta.sources[src]) src = ids[0];
+store.set(`pr-src-${meta.id}`, src);
+
+// time maps: audio second <-> score (video) second
+const V = (meta.map || []).map((p) => p[0]), S = (meta.map || []).map((p) => p[1]);
+function interp(x, xs, ys) {
+  const n = xs.length;
+  if (!n) return x;
+  if (x <= xs[0]) return ys[0] + (x - xs[0]);
+  if (x >= xs[n - 1]) return ys[n - 1] + (x - xs[n - 1]);
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (xs[m] <= x) lo = m; else hi = m; }
+  const f = (x - xs[lo]) / (xs[hi] - xs[lo] || 1);
+  return ys[lo] + f * (ys[hi] - ys[lo]);
+}
+const song = src === "song" && V.length > 1;
+const toScore = song ? (t) => interp(t, S, V) : (t) => t;
+const fromScore = song ? (t) => interp(t, V, S) : (t) => t;
+const offKey = `pr-off-${meta.id}-${src}-${meta.built || ""}`;  // a rebuilt song forgets old nudges
+let offset = Number(store.get(offKey, 0)) / 1000;      // + : the cursor waits for the sound
+// every sound gets silence in front (its "pad") so the tab's first note comes at the same moment on all of them; the
+// score's axis is the video's time + the video's pad (score_offset), with an empty bar for the lead-in
+const shift = meta.score_offset || 0;
+const pad = meta.sources[src].pad || 0;
+const scoreNow = (audioT) => Math.max(0, toScore(audioT - pad) + shift - offset);
+const audioAt = (scoreT) => Math.max(0, fromScore(scoreT - shift + offset) + pad);
+
+// the sound buttons
+for (const id of ids) {
+  const lab = document.createElement("label");
+  const inp = document.createElement("input");
+  inp.type = "radio"; inp.name = "src"; inp.value = id; inp.checked = id === src;
+  const sp = document.createElement("span"); sp.textContent = meta.sources[id].label;
+  if (id === "song" && meta.sources[id].verdict) lab.title = `원곡과 맞추기: ${meta.sources[id].verdict} · 유사도 ${meta.sources[id].similarity}`;
+  lab.append(inp, sp);
+  inp.addEventListener("change", () => switchSource(id));
+  $("srcs").append(lab);
+}
+
+const engine = new Engine();
+let settingRate = false;  // true while we set alphaTab's speed (it calls the handler back)
+engine.add({ id: src, label: meta.sources[src].label, group: "rec", on: true });
+(async () => {  // decoded here, not by the engine, to put the pad of silence in front
+  const r = await fetch(`audio/${src}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const raw = await engine.ctx.decodeAudioData(await r.arrayBuffer());
+  const n = Math.round(pad * raw.sampleRate);
+  const buf = engine.ctx.createBuffer(raw.numberOfChannels, raw.length + n, raw.sampleRate);
+  for (let c = 0; c < raw.numberOfChannels; c++) buf.getChannelData(c).set(raw.getChannelData(c), n);
+  engine.setBuffer(src, buf);
+})().catch((e) => { $("status").textContent = `소리를 불러오지 못했습니다: ${e.message || e}`; });
+
+const abs = (p) => new URL(p, location.href).href;
+const api = new alphaTab.AlphaTabApi($("at"), {
+  core: { fontDirectory: abs("/alphatab/font/"), scriptFile: abs("/alphatab/alphaTab.min.js"), engine: "svg" },
+  display: { layoutMode: alphaTab.LayoutMode.Page, scale: 1.05 },
+  player: { playerMode: alphaTab.PlayerMode.EnabledExternalMedia, enableCursor: true, enableAnimatedBeatCursor: true,
+            enableUserInteraction: true, scrollMode: alphaTab.ScrollMode.Continuous, scrollElement: "#viewport",
+            scrollOffsetY: -40 },
+});
+const scoreDur = () => engine.duration > 0 ? scoreNow(engine.duration) + offset : (meta.video_duration || 0) + shift;
+const handler = {
+  get backingTrackDuration() { return scoreDur() * 1000; },
+  get playbackRate() { return engine.rate; },
+  set playbackRate(v) { if (!settingRate) setRate(v); },  // alphaTab calls this back when we set its speed
+  get masterVolume() { return engine.out.gain.value; },
+  set masterVolume(v) { engine.out.gain.value = v; },
+  seekTo(ms) { engine.seek(audioAt(ms / 1000)); },
+  play() { engine.play(); },
+  pause() { engine.pause(); },
+};
+let raf = 0;
+const tick = () => {
+  const t = engine.currentTime;
+  if (api.player && api.player.output) api.player.output.updatePosition(scoreNow(t) * 1000);
+  $("time").textContent = `${fmt(t)} / ${fmt(engine.duration)}`;
+  if (!engine.paused) raf = requestAnimationFrame(tick);
+};
+const connect = () => { if (api.player && api.player.output) api.player.output.handler = handler; };
+let playerReady = false, startAt = params.has("t") ? Number(params.get("t")) : null;
+const ready = () => {
+  $("play").disabled = !(playerReady && engine.duration > 0);
+  if (!$("play").disabled && startAt !== null) { engine.seek(audioAt(startAt)); startAt = null; }
+  tick();
+};
+api.playerReady.on(() => { connect(); playerReady = true; ready(); });
+connect();
+engine.addEventListener("loadedmetadata", ready);
+engine.addEventListener("play", () => { $("play").textContent = "⏸ 일시정지"; cancelAnimationFrame(raf); tick(); });
+engine.addEventListener("pause", () => { $("play").textContent = "▶ 재생"; tick(); });
+engine.addEventListener("seeked", tick);
+engine.addEventListener("ended", () => api.stop());
+engine.addEventListener("error", (e) => { $("status").textContent = `소리를 불러오지 못했습니다: ${e.detail && e.detail.message || e.detail}`; });
+$("play").addEventListener("click", () => api.playPause());
+
+fetch("score.alphatex").then((r) => r.text()).then((tex) => api.tex(tex));
+window.practice = { engine, api, meta, toScore, fromScore };  // for checking from the console
+
+// speed (the engine slows the sound and a pitch shifter brings the pitch back)
+const rateEl = $("rate");
+function setRate(v) {
+  const r = Math.min(1, Math.max(0.5, Math.round(Number(v) * 20) / 20));
+  rateEl.value = String(Math.round(r * 100));
+  $("rateVal").textContent = `${Math.round(r * 100)}%`;
+  store.set("pr-rate", r);
+  if (!settingRate && Math.abs((api.playbackSpeed || 1) - r) > 1e-6) {  // the animated cursor's pace between frames
+    settingRate = true;
+    try { api.playbackSpeed = r; } finally { settingRate = false; }
+  }
+  return engine.setRate(r).then(tick);
+}
+rateEl.addEventListener("input", () => { $("rateVal").textContent = `${rateEl.value}%`; });
+rateEl.addEventListener("change", () => setRate(Number(rateEl.value) / 100));
+setRate(Number(params.get("rate") || store.get("pr-rate", 1)));
+
+// sync offset
+const offEl = $("offset");
+const showOff = () => { const v = Math.round(offset * 1000); $("offVal").textContent = `${v > 0 ? "+" : ""}${v}ms`;
+  $("offVal").style.color = v ? "#c01c28" : ""; };  // red while nudged, so a forgotten nudge shows
+offEl.value = String(Math.round(offset * 1000)); showOff();
+offEl.addEventListener("input", () => { offset = Number(offEl.value) / 1000; showOff(); store.set(offKey, offEl.value); tick(); });
+$("offReset").addEventListener("click", () => { offEl.value = "0"; offset = 0; showOff(); store.set(offKey, 0); tick(); });
+// old builds' nudges (keys without this build's stamp) are dropped
+try { for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i);
+  if (k && k.startsWith(`pr-off-${meta.id}-`) && !k.endsWith(`-${meta.built || ""}`)) localStorage.removeItem(k); } } catch { /* private window */ }
+
+function switchSource(id) {
+  if (id === src) return;
+  const here = scoreNow(engine.currentTime);
+  engine.pause();
+  const q = new URLSearchParams({ src: id, t: here.toFixed(2), rate: String(engine.rate) });
+  location.search = q.toString();
+}
+
+// keys: space play / pause, - + speed, arrows 5 s
+document.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" && e.target.type !== "range" && e.target.type !== "radio")) return;
+  if (e.code === "Space") { e.preventDefault(); if (!$("play").disabled) api.playPause(); }
+  else if (e.key === "-" ) { setRate(engine.rate - 0.05); }
+  else if (e.key === "+" || e.key === "=") { setRate(engine.rate + 0.05); }
+  else if (e.key === "ArrowLeft" && e.target === document.body) { engine.seek(engine.currentTime - 5); }
+  else if (e.key === "ArrowRight" && e.target === document.body) { engine.seek(engine.currentTime + 5); }
+});
+
+const q = meta.quality && meta.quality !== "usable" ? ` · 탭 판정 ${meta.quality}(일부 마디가 틀릴 수 있음)` : "";
+$("status").textContent = `${meta.bars}마디 · 튜닝 ${meta.tuning.length}줄 · 마디 시각 보정 ${meta.lead_s >= 0 ? "+" : ""}${meta.lead_s}s${q}` +
+  ` · 탭을 누르면 그 자리로 · Space 재생/정지`;
+</script>
+</body>
+</html>

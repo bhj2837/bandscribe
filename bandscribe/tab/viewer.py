@@ -38,7 +38,7 @@ import mimetypes
 import re
 import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +51,8 @@ VIEWER_DIR = Path(__file__).with_name("viewer")
 TEMPLATE = VIEWER_DIR / "index.html"
 HOME_TEMPLATE = VIEWER_DIR / "home.html"
 _SONG_ROUTE = re.compile(r"^/s/([A-Za-z0-9_-]{1,64})(/.*)?$")
+PRACTICE_TEMPLATE = VIEWER_DIR / "practice.html"
+_PRACTICE_ROUTE = re.compile(r"^/p/([A-Za-z0-9_-]{1,80})(/.*)?$")
 AUDIO_EXTS = (".mp3", ".m4a", ".mp4", ".wav", ".flac", ".ogg", ".opus", ".webm", ".aac")
 MIME = {".alphatex": "text/plain; charset=utf-8", ".u8": "application/octet-stream", ".gp5": "application/octet-stream", ".mjs": "text/javascript",
         ".js": "text/javascript", ".woff2": "font/woff2", ".woff": "font/woff", ".sf2": "application/octet-stream",
@@ -303,6 +305,30 @@ def home_page(rows: list[dict[str, Any]]) -> str:
     return page.replace("{{SUMMARY}}", html.escape(summary)).replace("{{SECTIONS}}", sections)
 
 
+def _practice_row(meta: Mapping[str, Any]) -> dict[str, Any]:
+    return {"id": meta["id"], "title": meta.get("title", meta["id"]), "bars": meta.get("bars"),
+            "sources": [v.get("label", k) for k, v in (meta.get("sources") or {}).items()],
+            "quality": meta.get("quality")}
+
+
+def practice_home(songs: Sequence[Mapping[str, Any]]) -> str:
+    """``/practice``: the practice songs (``bandscribe practice add``)."""
+    rows = "".join(
+        f'<tr><td><a href="/p/{html.escape(s["id"])}/">{html.escape(s["title"])}</a></td><td>{s["bars"]}</td>'
+        f'<td>{html.escape(" · ".join(s["sources"]))}</td><td>{html.escape(str(s["quality"] or ""))}</td></tr>'
+        for s in songs)
+    body = (f"<table><thead><tr><th>곡</th><th>마디</th><th>소리</th><th>탭 판정</th></tr></thead><tbody>{rows}"
+            "</tbody></table>") if songs else "<p>연습 곡이 없습니다. <code>bandscribe practice add &lt;영상&gt;</code> 으로 만드세요.</p>"
+    return ("<!doctype html><html lang='ko'><head><meta charset='utf-8'><title>연습 곡</title>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<style>:root{--bg:#fafafa;--fg:#222;--line:#ddd;--link:#1a5fb4}"
+            "@media (prefers-color-scheme: dark){:root{--bg:#1b1b1b;--fg:#ddd;--line:#444;--link:#8ab4f8}}"
+            "body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:24px}"
+            "a{color:var(--link)}table{border-collapse:collapse}td,th{padding:6px 12px;border-bottom:1px solid var(--line);"
+            "text-align:left}</style></head><body><p><a href='/home'>← 악보 곡 목록</a></p><h1>연습 곡</h1>"
+            f"{body}</body></html>")
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "bandscribe-viewer"
 
@@ -381,6 +407,41 @@ class _Handler(BaseHTTPRequestHandler):
                     return  # the browser cancelled (seek)
                 left -= len(chunk)
 
+    def _practice(self, sid: str, sub: str) -> None:
+        """``/p/<id>/...``: a practice song (``bandscribe.practice``): the page, its meta (no disk paths), the score
+        and its sounds (with HTTP Range). A sound must lie inside the data folder."""
+        from bandscribe import paths
+        from bandscribe.practice import build as PB
+
+        meta_p = _inside(PB.root(), f"{sid}/meta.json")
+        if meta_p is None:
+            return self.send_error(404)
+        d = meta_p.parent
+        if sub == "":
+            self.send_response(301)
+            self.send_header("Location", urlsplit(self.path).path + "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if sub in ("/", "/index.html"):
+            page = PRACTICE_TEMPLATE.read_text(encoding="utf-8").replace("{{TITLE}}", html.escape(meta.get("title", sid)))
+            return self._send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
+        if sub == "/meta.json":
+            pub = dict(meta)
+            pub["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "file"} for k, v in meta["sources"].items()}
+            return self._json(pub)
+        if sub == "/score.alphatex":
+            return self._send_file(d / "score.alphatex")
+        if sub.startswith("/audio/"):
+            src = meta["sources"].get(sub[len("/audio/"):])
+            if src:
+                f = Path(src["file"]).resolve()
+                data_root = Path(paths.DATA).resolve()
+                if f.is_file() and (f == data_root or data_root in f.parents):
+                    return self._send_file(f)
+        return self.send_error(404)
+
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         if not self._host_ok():
             return self.send_error(403)
@@ -395,6 +456,16 @@ class _Handler(BaseHTTPRequestHandler):
         if route.startswith("/static/") and route.endswith(".js"):
             p = _inside(VIEWER_DIR, route[len("/static/"):])
             return self._send_file(p) if p else self.send_error(404)
+        if route in ("/practice", "/api/practice"):
+            from bandscribe.practice import build as PB
+
+            songs = [_practice_row(m) for m in PB.list_songs()]
+            if route == "/api/practice":
+                return self._json({"songs": songs})
+            return self._send_bytes(practice_home(songs).encode("utf-8"), "text/html; charset=utf-8")
+        pm = _PRACTICE_ROUTE.match(route)
+        if pm:
+            return self._practice(pm.group(1), pm.group(2) or "")
         ctx, route = self._song(route)
         if ctx is None:
             return self.send_error(404)
