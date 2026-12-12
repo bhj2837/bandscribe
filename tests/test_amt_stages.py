@@ -727,6 +727,8 @@ def test_lr_channels_chain(job, monkeypatch):
     assert (d["amt_gtr"] / "channels" / "guitar_L.json").is_file()
     g = atomic.read_json(d["notes"] / "guitar_all.json")["notes"]
     assert {n.get("side") for n in g} == {None, "L", "R"} and len(g) == 32
+    cnt = atomic.read_json(d["notes"] / "guitar_count.json")["notes"]  # E55: the mono pass, for the part count
+    assert len(cnt) == 20 and not any("side" in n for n in cnt)
 
     # no R3 window: the channels are not transcribed, the output is the mono pass
     atomic.write_json(router / "router.json", {"format": "bandscribe.router/1",

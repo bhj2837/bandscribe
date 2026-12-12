@@ -154,3 +154,35 @@ def test_sheet_per_part_counts_shared_notes_in_both_parts():
     assert parts["gtr1"].f1 == 100.0 and parts["gtr2"].f1 == 100.0
     o.guitar_shared = []
     assert SH.per_part(o, [g1, g2], lambda _b: 0)[1]["gtr2"].fn == 1
+
+
+def test_count_from_mono_pass_keeps_a_double_one_part():
+    """E55: a wide double's channels can look like two sides note by note; the count reads the mono pass instead."""
+    from bandscribe.parts import stage as PS
+
+    notes, sigs, wins = _two_channel_song(6.0)  # merged notes: each channel's notes measured on its side
+    mono = [n(0.25 * k, 40 + k % 3) for k in range(40)]
+    mono_sigs = [{"ild_db": 0.2 * (-1) ** k, "coh": 0.5} for k in range(40)]  # the double: centred in the mono pass
+    params = {**PS.parts_params(Config.model_validate({"amt": {"guitar_channels": "lr"}}))}
+    assert params["count_from"] == "mono"
+    body = PS.parts_song(notes, sigs, wins, [], params, None, (mono, mono_sigs))
+    assert body["count"]["chosen"] == 1 and body["count"]["count_from"] == "mono"
+    assert not any(x["shared"] for x in body["notes"])
+    # two parts in the mono pass: the channels' notes follow their channel
+    mono_sigs = [{"ild_db": 6.0 if k % 2 else -6.0, "coh": 0.9} for k in range(80)]
+    mono = [n(0.125 * k, 40 + k % 3 if k % 2 else 64 + k % 4) for k in range(80)]
+    body = PS.parts_song(notes, sigs, wins, [], params, None, (mono, mono_sigs))
+    assert body["count"]["chosen"] == 2 and body["count"]["channels"]
+    assert len({x["line"] for x in body["notes"] if x.get("side") == "L"}) == 1
+    # a forced count (--parts) uses the channels whatever the mono pass says
+    body = PS.parts_song(notes, sigs, wins, [], {**params, "k": 2}, None, (mono, [{"ild_db": 0.0}] * 80))
+    assert body["count"]["chosen"] == 2 and body["count"]["forced"] == 2
+
+
+def test_side_sigs_veto_keeps_the_other_sides_bleed():
+    notes = [{**n(1, 40), "side": "R"}, {**n(1, 41), "side": "R"}, {**n(1, 42), "side": "L"}]
+    sigs = [{"ild_db": 5.0, "coh": 0.9}, {"ild_db": 1.0, "coh": 0.9}, {"ild_db": -2.0, "coh": 0.9}]
+    out = CH.side_sigs(notes, sigs, veto_db=3.0)
+    assert out[0] == sigs[0]  # clearly left: the left guitar's bleed in the right channel
+    assert out[1]["ild_db"] == -CH.SIDE_ILD_DB and out[2]["ild_db"] == CH.SIDE_ILD_DB
+    assert CH.side_sigs(notes, sigs)[0]["ild_db"] == -CH.SIDE_ILD_DB  # off: the channel wins (E54)

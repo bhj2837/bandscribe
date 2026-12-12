@@ -3,9 +3,9 @@
     python -m bandscribe.parts.eval_e54 g0 <song ...>   # GPU: the G0 items' channels (R3 spans), eval cache
     python -m bandscribe.parts.eval_e54 g0score         # CPU: part count and macro per scenario, mono vs lr
     python -m bandscribe.parts.eval_e54 seed            # E53's channel transcriptions (eval cache) -> the dev jobs' caches
-    python -m bandscribe.parts.eval_e54 dev             # dev sheet songs through the pipeline, mono then lr, back to mono
+    python -m bandscribe.parts.eval_e54 dev [arm ...]   # dev sheet songs through the pipeline per arm, back to mono
     python -m bandscribe.parts.eval_e54 jpop            # J-pop table (怪獣の花唄 against あいろな's tab, 狭心症 part shares)
-    python -m bandscribe.parts.eval_e54 test            # test view 3 (open_test): mono and lr, pooled values only
+    python -m bandscribe.parts.eval_e54 test <exp> <arm ...>  # test view 3 (open_test), pooled values only
 
 Every pipeline arm runs ``bandscribe run <job> --no-ask [--set amt.guitar_channels=lr]`` and leaves the job on the
 defaults again at the end (the mono transcription comes from the job's cache). GPU steps stop when a game is running.
@@ -30,11 +30,12 @@ from typing import Any
 
 from bandscribe import atomic, paths
 
-ARMS = ("mono", "lr")
+ARMS = ("mono", "lr")  # pipeline arms: lr = amt.guitar_channels=lr; lrv = that + parts.channel_veto_db (E55 mcv)
 GAMES = ("league of legends.exe", "valorant-win64")  # the game itself, not the Riot client
 JPOP = {"f-07f21d0ec2cb1bb4": "怪獣の花唄", "f-5959ab5fa06d86ad": "狭心症"}  # the two E53 transcribed
 E53_SONGS = ("anb", "hbt", "hnn")
 TEST_VIEW = "3 phase-3 batch"
+VETO_DB = 3.0  # E55 arm mcv: parts.channel_veto_db (= parts.side_db, not tuned)
 
 
 def out_dir() -> Path:
@@ -160,12 +161,12 @@ def _guitar(notes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 def score_item(it: Mapping[str, Any], notes: Sequence[Mapping[str, Any]], sigs: Sequence[Mapping[str, Any]],
-               truth: Sequence[set[str]], params: Mapping[str, Any]) -> dict[str, Any]:
+               truth: Sequence[set[str]], params: Mapping[str, Any], count: Any = None) -> dict[str, Any]:
     from bandscribe.parts import eval as PE
     from bandscribe.parts import stage as PS
 
     body = PS.parts_song(list(notes), list(sigs), list(it["windows"]), list((it.get("grid") or {}).get("bars") or []),
-                         dict(params), it.get("repeat"))
+                         dict(params), it.get("repeat"), count)
     pred = [None if n["line"] == PS.UNASSIGNED else str(n["line"]) for n in body["notes"]]
     macro, _ = PE.macro_hungarian(truth, pred)
     return {"k": body["count"]["chosen"], "macro": None if macro is None else round(100 * macro, 2), "n": len(notes),
@@ -199,8 +200,10 @@ def g0_score() -> dict[str, Any]:
                    "r3": sum(1 for w in it["windows"] if w.get("label") in CH.GATE_LABELS), "windows": len(it["windows"])}
             if row["r3"] == 0:
                 row["lr"] = dict(mono)
+                row["lr55"] = dict(mono)
+                row["lr55v"] = dict(mono)
             elif doc is None or iid not in doc["spans"]:
-                row["lr"] = None  # not transcribed yet
+                row["lr"] = row["lr55"] = row["lr55v"] = None  # not transcribed yet
             else:
                 nt = doc["notes"]
                 merged, rep = CH.merge(_guitar(it["sys"]), _guitar(nt[f"{iid}.L"]), _guitar(nt[f"{iid}.R"]),
@@ -216,6 +219,10 @@ def g0_score() -> dict[str, Any]:
                 row["lr"] = {**score_item(it, merged, sigs, truth, params),
                              "channels": {k: rep[k] for k in ("lr_windows", "gated_windows", "collapsed_windows")},
                              "sides": {k: rep["notes"][k] for k in ("L", "R", "LR", "mono_kept")}}
+                # E55: the part count from the mono pass (the item's own notes and signatures)
+                row["lr55"] = score_item(it, merged, sigs, truth, params, (list(it["sys"]), list(it["sigs"])))
+                row["lr55v"] = score_item(it, merged, sigs, truth, {**params, "channel_veto_db": VETO_DB},
+                                          (list(it["sys"]), list(it["sigs"])))
             rows.append(row)
     by: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
@@ -223,7 +230,8 @@ def g0_score() -> dict[str, Any]:
         if r["lr"] and (r["lr"]["k"], r["lr"]["macro"]) != (r["mono"]["k"], r["mono"]["macro"]):
             print(f"{r['scenario']:4s} {r['song'][:34]:34s} k_true {r['k_true']} R3 {r['r3']}/{r['windows']} "
                   f"mono k {r['mono']['k']} macro {r['mono']['macro']} -> lr k {r['lr']['k']} macro {r['lr']['macro']} "
-                  f"{r['lr'].get('sides')} {r['lr'].get('channels')}", flush=True)
+                  f"| lr55 k {r['lr55']['k']} macro {r['lr55']['macro']} | lr55v {r['lr55v']['macro']} {r['lr'].get('sides')} {r['lr'].get('channels')}",
+                  flush=True)
     print()
     summary = {}
     for sc, rs in sorted(by.items()):
@@ -233,13 +241,16 @@ def g0_score() -> dict[str, Any]:
             v = [r[arm]["macro"] for r in rr if r[arm]["macro"] is not None]
             return round(float(np.mean(v)), 2) if v else float("nan")
 
-        new_split = sum(1 for r in done if r["lr"]["k"] > r["k_true"] and r["mono"]["k"] <= r["k_true"])
-        summary[sc] = {"n": len(rs), "done": len(done), "count_mono": sum(r["mono"]["k"] == r["k_true"] for r in done),
-                       "count_lr": sum(r["lr"]["k"] == r["k_true"] for r in done), "macro_mono": m("mono"),
-                       "macro_lr": m("lr"), "new_oversplit": new_split}
-        s = summary[sc]
-        print(f"{sc:4s} n {s['done']}/{s['n']}  count {s['count_mono']} -> {s['count_lr']}  macro {s['macro_mono']:6.2f} -> "
-              f"{s['macro_lr']:6.2f}  new over-splits {new_split}", flush=True)
+        s = summary[sc] = {"n": len(rs), "done": len(done), "count_mono": sum(r["mono"]["k"] == r["k_true"] for r in done),
+                           "macro_mono": m("mono")}
+        for arm in ("lr", "lr55", "lr55v"):
+            s[f"count_{arm}"] = sum(r[arm]["k"] == r["k_true"] for r in done)
+            s[f"macro_{arm}"] = m(arm)
+            s[f"new_oversplit_{arm}"] = sum(1 for r in done if r[arm]["k"] > r["k_true"] and r["mono"]["k"] <= r["k_true"])
+        print(f"{sc:4s} n {s['done']}/{s['n']}  count {s['count_mono']} / {s['count_lr']} / {s['count_lr55']} / "
+              f"{s['count_lr55v']}  macro {s['macro_mono']:6.2f} / {s['macro_lr']:6.2f} / {s['macro_lr55']:6.2f} / "
+              f"{s['macro_lr55v']:6.2f}  new over-splits {s['new_oversplit_lr']} / {s['new_oversplit_lr55']} / "
+              f"{s['new_oversplit_lr55v']}   (mono / E54 lr / E55 mc / E55 mcv)", flush=True)
     atomic.write_json(out_dir() / "g0_score.json", {"rows": rows, "summary": summary})
     return summary
 
@@ -250,8 +261,10 @@ def g0_score() -> dict[str, Any]:
 def run_job(job: str, arm: str) -> float:
     """``bandscribe run`` the job on ``arm``; seconds taken. Raises on a failed run."""
     cmd = [sys.executable, "-m", "bandscribe", "run", job, "--no-ask"]
-    if arm == "lr":
+    if arm in ("lr", "lrv"):
         cmd += ["--set", "amt.guitar_channels=lr"]
+    if arm == "lrv":
+        cmd += ["--set", f"parts.channel_veto_db={VETO_DB}"]
     env = paths.child_env({"PYTHONIOENCODING": "utf-8", "COLUMNS": "160"})
     t0 = time.perf_counter()
     log = out_dir() / "logs" / f"{job}.{arm}.log"
@@ -318,18 +331,19 @@ class SimpleStore:
         return Path(paths.JOBS) / song_key
 
 
-def sheet_arms(songs: Sequence[Any], split: str, access: Any = None, *, per_song: bool) -> dict[str, Any]:
+def sheet_arms(songs: Sequence[Any], split: str, access: Any = None, *, per_song: bool,
+               arms: Sequence[str] = ARMS) -> dict[str, Any]:
     """Each song on mono, then lr (scored after each), then back on mono. Pooled values per arm; per-song values only
     when ``per_song`` (dev)."""
     from bandscribe.eval import sheets as SH
 
     res: dict[str, Any] = {"arms": {}, "channels": {}, "run_s": defaultdict(dict)}
-    for arm in ARMS:
+    for arm in arms:
         for s in songs:
-            if arm == "lr":
-                _no_game(f"{s.id} lr")
+            if arm != "mono":
+                _no_game(f"{s.id} {arm}")
             res["run_s"][s.id][arm] = round(run_job(s.job, arm), 1)
-            if arm == "lr":
+            if arm != "mono":
                 res["channels"][s.id] = channels_report(s.job)
         doc = SH.evaluate(list(songs), split=split, access=access)
         res["arms"][arm] = doc
@@ -345,25 +359,25 @@ def sheet_arms(songs: Sequence[Any], split: str, access: Any = None, *, per_song
     return res
 
 
-def dev() -> None:
+def dev(arms: Sequence[str] = ARMS) -> None:
     from bandscribe.eval import sheets as SH
 
     songs = [s for s in SH.load_songs()[0] if s.split == "dev"]
-    res = sheet_arms(songs, "dev", per_song=True)
+    res = sheet_arms(songs, "dev", per_song=True, arms=list(arms))
     for sid, ch in res["channels"].items():
         print(sid, json.dumps(ch, ensure_ascii=False), "run s", res["run_s"][sid], flush=True)
-    atomic.write_json(out_dir() / "dev.json", res)
+    atomic.write_json(out_dir() / f"dev_{'_'.join(arms)}.json", res)
 
 
-def test() -> None:
-    """Test view 3: pooled values of both arms only (the per-song table stays in test_view3.json, unread)."""
+def test(exp: str, arms: Sequence[str]) -> None:
+    """Test view 3: pooled values of the arms only (the per-song table stays in test_view3.json, unread)."""
     from bandscribe.eval import sheets as SH
 
     songs = [s for s in SH.load_songs()[0] if s.split == "test"]
-    access = SH.open_test("E54", TEST_VIEW, songs=[s.id for s in songs])
-    res = sheet_arms(songs, "test", access, per_song=False)
+    access = SH.open_test(exp, TEST_VIEW, songs=[s.id for s in songs])
+    res = sheet_arms(songs, "test", access, per_song=False, arms=list(arms))
     atomic.write_json(out_dir() / "test_view3.json", res)
-    for arm in ARMS:
+    for arm in arms:
         p = res["arms"][arm]["pooled"]
         print(arm, "pooled", json.dumps({k: p[k]["F1"] for k in ("merged", "merged_drift", "parts", "bass")}),
               "phrases", p["phrases"]["practisable_share"], flush=True)
@@ -424,8 +438,12 @@ def main(argv: Sequence[str]) -> None:
         g0_transcribe(rest or sorted(_items_by_song()))
     elif cmd == "g0score":
         g0_score()
-    elif cmd in ("seed", "dev", "test", "jpop"):
-        {"seed": seed, "dev": dev, "test": test, "jpop": jpop}[cmd]()
+    elif cmd == "dev":
+        dev(rest or ARMS)
+    elif cmd == "test":  # test <exp id> <arm ...>, e.g. test E55 mono lr
+        test(rest[0], rest[1:])
+    elif cmd in ("seed", "jpop"):
+        {"seed": seed, "jpop": jpop}[cmd]()
     else:
         raise SystemExit(__doc__)
 

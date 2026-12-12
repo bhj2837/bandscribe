@@ -408,6 +408,9 @@ class PartsCfg(_Section):
     # M7b: re-decide whole windows by stream continuity and repeats, with track.DEFAULT_PARAMS. E27 rejected it
     # (it changed no note at its dev choice), so it is off and no tuned values are wired in.
     track: bool = False
+    # E55 (with amt.guitar_channels = "lr"): a note one channel heard alone keeps its measured signature when the stem
+    # puts it clearly on the other side (|ILD| >= this, dB): the other channel's bleed. 0 = off (E54: channel wins).
+    channel_veto_db: float = Field(0.0, ge=0.0, le=20.0)
 
 
 class ViewsCfg(_Section):

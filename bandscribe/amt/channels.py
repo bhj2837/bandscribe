@@ -131,14 +131,20 @@ def merge(mono: Sequence[Mapping[str, Any]], left: Sequence[Mapping[str, Any]], 
 SIDE_ILD_DB = 6.0  # parts: a channel note's ILD as the diarizer sees it (|ILD| >= 3 dB is already one side, E51)
 
 
-def side_sigs(notes: Sequence[Mapping[str, Any]], sigs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def side_sigs(notes: Sequence[Mapping[str, Any]], sigs: Sequence[Mapping[str, Any]], veto_db: float = 0.0
+              ) -> list[dict[str, Any]]:
     """The stereo signatures the diarizer sees: an ``L`` / ``R`` note is on its channel's side, whatever the stem's
-    ILD at its harmonics says (the channel heard it alone); ``LR`` and mono notes keep their measured signature."""
+    ILD at its harmonics says (the channel heard it alone); ``LR`` and mono notes keep their measured signature.
+    E55 ``veto_db`` > 0: a channel's note whose measured ILD puts it on the other side by at least that much keeps its
+    measured signature (the other guitar's bleed into this channel)."""
     out = []
     for n, s in zip(notes, sigs):
         side = n.get("side")
-        if side in ("L", "R"):
-            ild = (s or {}).get("ild_db")
+        ild = (s or {}).get("ild_db")
+        if side in ("L", "R") and veto_db > 0 and ild is not None and (
+                float(ild) <= -veto_db if side == "L" else float(ild) >= veto_db):
+            out.append(dict(s or {}))
+        elif side in ("L", "R"):
             mag = SIDE_ILD_DB if ild is None else max(SIDE_ILD_DB, abs(float(ild)))
             out.append({**(s or {}), "ild_db": mag if side == "L" else -mag, "coh": 1.0})
         else:

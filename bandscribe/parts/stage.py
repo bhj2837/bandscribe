@@ -44,10 +44,29 @@ def _cfg(cfg: Any) -> Any:
     return cfg if isinstance(cfg, Config) else Config.model_validate(cfg or {})
 
 
+def _channels_on(cfg: Any) -> bool:
+    return str(_cfg(cfg).amt.guitar_channels) == "lr"
+
+
 def notesig_params(cfg: Any) -> dict[str, Any]:
     from bandscribe.router import notesig as NS
 
-    return {"n_fft": NS.N_FFT, "hop": NS.HOP, "hold_s": NS.HOLD_S, "low_hz": NS.LOW_HZ, "n_harm": NS.N_HARM}
+    out = {"n_fft": NS.N_FFT, "hop": NS.HOP, "hold_s": NS.HOLD_S, "low_hz": NS.LOW_HZ, "n_harm": NS.N_HARM}
+    if _channels_on(cfg):  # E55: also the count notes' signatures (default key unchanged)
+        out["count_notes"] = "mono"
+    return out
+
+
+COUNT_FILE = "guitar_count.json"  # bandscribe.amt.stage.COUNT_FILE
+
+
+def count_inputs(notes_dir: Path, notesig_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """E55: (the mono pass's notes, their signatures) when the run transcribed the channels, else None."""
+    p = Path(notes_dir) / COUNT_FILE
+    sig = atomic.read_json(Path(notesig_dir) / NOTESIG_FILE)
+    if not p.is_file() or "count_sigs" not in sig:
+        return None
+    return list(atomic.read_json(p).get("notes") or []), list(sig.get("count_sigs") or [])
 
 
 def run_notesig(ctx: Any) -> None:
@@ -58,8 +77,12 @@ def run_notesig(ctx: Any) -> None:
     notes = list(atomic.read_json(dep["notes"] / "guitar_all.json").get("notes") or [])
     x, sr = _read_stereo(dep["sep"] / "stems" / "guitar.wav")
     sigs = NS.signatures(x, sr, notes) if notes else []
-    atomic.write_json(Path(ctx.out_dir) / NOTESIG_FILE, {"format": NOTESIG_FORMAT, "params": dict(ctx.params),
-                                                         "n_notes": len(notes), "sigs": sigs})
+    doc = {"format": NOTESIG_FORMAT, "params": dict(ctx.params), "n_notes": len(notes), "sigs": sigs}
+    cpath = dep["notes"] / COUNT_FILE
+    if ctx.params.get("count_notes") == "mono" and cpath.is_file():  # E55
+        cnotes = list(atomic.read_json(cpath).get("notes") or [])
+        doc["count_sigs"] = NS.signatures(x, sr, cnotes) if cnotes else []
+    atomic.write_json(Path(ctx.out_dir) / NOTESIG_FILE, doc)
 
 
 def parts_params(cfg: Any) -> dict[str, Any]:
@@ -75,6 +98,10 @@ def parts_params(cfg: Any) -> dict[str, Any]:
            "tau": float(p.tau), "track": bool(p.track)}
     if p.note_side_db > 0:  # E51: written only when on, so a stage without it keeps its key
         out["count"].update(note_side_db=float(p.note_side_db), note_side_coh=float(p.note_side_coh))
+    if _channels_on(c):  # E55: count on the mono pass's notes when the channels were transcribed
+        out["count_from"] = "mono"
+        if p.channel_veto_db > 0:
+            out["channel_veto_db"] = float(p.channel_veto_db)
     return out
 
 
@@ -91,8 +118,8 @@ def bar_index(notes: list[dict[str, Any]], bars: list[dict[str, Any]]) -> list[i
 
 
 def parts_song(notes: list[dict[str, Any]], sigs: list[dict[str, Any]], windows: list[dict[str, Any]],
-               bars: list[dict[str, Any]], params: dict[str, Any], repeat: dict[str, Any] | None = None
-               ) -> dict[str, Any]:
+               bars: list[dict[str, Any]], params: dict[str, Any], repeat: dict[str, Any] | None = None,
+               count: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """The ``guitar_lines.json`` body (module doc)."""
     from bandscribe.parts import diarize as DZ
     from bandscribe.parts import track as TR
@@ -102,12 +129,24 @@ def parts_song(notes: list[dict[str, Any]], sigs: list[dict[str, Any]], windows:
     k = int(params.get("k") or 0)
     run = dict(bar_of=bar_index(notes, bars), params=params.get("count"), tau=float(params.get("tau", 0.4)),
                tracking={} if params.get("track") else None, repeat=repeat)
-    d = DZ.diarize(notes, sigs, windows, k_force=k or None, **run)
-    if any(n.get("side") in ("L", "R") for n in notes) and d["count"]["chosen"] >= 2:
+    sided = any(n.get("side") in ("L", "R") for n in notes)
+    veto = float(params.get("channel_veto_db") or 0.0)
+    if sided and count is not None and not k:
+        # E55: the part count comes from the mono pass (``count`` = its notes and signatures, what the run without the
+        # channels counts on); the channels' notes are then assigned with that count forced
+        cn, cs = count
+        dc = DZ.diarize(cn, cs, windows, bar_of=bar_index(cn, bars), params=params.get("count"), tau=run["tau"])
+        kk = int(dc["count"]["chosen"]) or 1
+        d = DZ.diarize(notes, CH.side_sigs(notes, sigs, veto) if kk >= 2 else sigs, windows, k_force=kk, **run)
+        d = {**d, "count": {**dc["count"], "chosen": d["count"]["chosen"], "forced": None, "channels": kk >= 2,
+                            "count_from": "mono", "reasons": list(dc["count"].get("reasons") or [])}}
+    else:
+        d = DZ.diarize(notes, sigs, windows, k_force=k or None, **run)
+    if sided and (count is None or k) and d["count"]["chosen"] >= 2:
         # E54 (bandscribe.amt.channels): the part count stays the measured signatures' (a wide double's channels are
         # one part: its notes sit near 0 dB ILD); once there are parts, a note one channel heard alone is on that
         # channel's side, and a note both heard is in both parts (``shared`` below)
-        ds = DZ.diarize(notes, CH.side_sigs(notes, sigs), windows, k_force=k or d["count"]["chosen"], **run)
+        ds = DZ.diarize(notes, CH.side_sigs(notes, sigs, veto), windows, k_force=k or d["count"]["chosen"], **run)
         d = {**ds, "count": {**d["count"], "chosen": ds["count"]["chosen"],
                              "reasons": list(d["count"].get("reasons") or []) + [
                                  r for r in ds["count"].get("reasons") or [] if r not in (d["count"].get("reasons") or [])],
@@ -135,7 +174,8 @@ def run_parts(ctx: Any) -> None:
     rpath = dep["sections"] / "repeat_map.json" if "sections" in dep else None
     repeat = atomic.read_json(rpath) if rpath is not None and rpath.is_file() else None
     params = dict(ctx.params)
-    body = parts_song(notes, sigs, windows, bars, params, repeat)
+    body = parts_song(notes, sigs, windows, bars, params, repeat,
+                      count_inputs(dep["notes"], dep["notesig"]) if params.get("count_from") == "mono" else None)
     doc = {"format": LINES_FORMAT, "params": params, **{k: v for k, v in gdoc.items() if k not in ("notes", "format")},
            **body}
     atomic.write_json(Path(ctx.out_dir) / LINES_FILE, doc)

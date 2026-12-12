@@ -331,6 +331,7 @@ def amt_gtr_params(cfg: Any) -> dict[str, Any]:
             raise ConfigError("amt.guitar_channels = \"lr\" 는 amt.guitar_view = \"guitar_mono\" 이고 "
                               "amt.guitar_null_seed 를 쓰지 않을 때만 씁니다.")
         params["channels"] = {"mode": channels, "gate_labels": list(CH.GATE_LABELS), "match_s": CH.MATCH_S,
+                              "mono_out": True,  # E55: channels/guitar_mono.json
                               "collapse": {"min_notes": CH.COLLAPSE_MIN_NOTES, "short_s": CH.SHORT_S,
                                            "short_share": CH.COLLAPSE_SHORT_SHARE, "ratio": CH.COLLAPSE_RATIO,
                                            "extra_per_s": CH.COLLAPSE_EXTRA_PER_S}}
@@ -705,6 +706,8 @@ def run_amt_gtr(ctx: Any) -> None:
     out_dir = Path(ctx.out_dir)
     for ch in CHANNELS:  # the channels' own notes (latency applied), for a look and for G0
         atomic.write_json(out_dir / "channels" / f"{ch}.json", apply_latency(raws[ch], params["latency_s"]))
+    # E55: the mono pass as it was, for the part count (bandscribe.parts.stage counts on it)
+    atomic.write_json(out_dir / "channels" / f"{vid}.json", apply_latency(raws[vid], params["latency_s"]))
     _write_ms_outputs(ctx, {vid: merged}, params, info)
     atomic.write_json(out_dir / CHANNELS_FILE, report)
     log.info("amt_gtr: 좌우 채널 전사 - R3 창 %d개 중 %d개(%.0f s)에 썼습니다, 무너진 창 %d개는 모노로; 음 L %d, R %d, "
@@ -997,8 +1000,14 @@ def _only(doc: Mapping[str, Any], classes: tuple[str, ...]) -> dict[str, Any]:
 
 
 def notes_params(cfg: Any) -> dict[str, Any]:
-    return {"silence_gate_db": float(amt_value(cfg, "amt.silence_gate_db")),
-            "silence_window_s": list(SG.DEFAULT_WINDOW_S), "bass_bleed": bool(amt_value(cfg, "amt.bass_bleed"))}
+    out = {"silence_gate_db": float(amt_value(cfg, "amt.silence_gate_db")),
+           "silence_window_s": list(SG.DEFAULT_WINDOW_S), "bass_bleed": bool(amt_value(cfg, "amt.bass_bleed"))}
+    if str(amt_value(cfg, "amt.guitar_channels")) == "lr":  # E55: written only when on (default key unchanged)
+        out["count_notes"] = "mono"
+    return out
+
+
+COUNT_FILE = "guitar_count.json"  # E55: the mono pass's guitar notes, gated like guitar_all, for the part count
 
 
 BLEED_FILE = "bleed.json"
@@ -1050,6 +1059,16 @@ def run_notes(ctx: Any) -> None:
                                              ctx.params.get("bass_bleed") else [], "notes": bled})
     validate_noteset(guitar_all)
     atomic.write_json(out_dir / "guitar_all.json", guitar_all)
+    mono_path = dd["amt_gtr"] / "channels" / "guitar_mono.json"
+    if ctx.params.get("count_notes") == "mono" and mono_path.is_file():
+        # E55: the part count reads the mono pass (a wide double's channels must not make a second part)
+        cdoc = _only(atomic.read_json(mono_path), I.GUITAR_CLASSES)
+        ckept, _ = SG.gate(cdoc["notes"], energy, str(cdoc.get("view") or ""), fps, gate_db=gate_db, window_s=window)
+        cdoc["notes"] = list(ckept)
+        if ctx.params.get("bass_bleed"):
+            cdoc["notes"], _ = bass_bleed(cdoc["notes"], dd.get("bass_f0"))
+        validate_noteset(cdoc)
+        atomic.write_json(out_dir / COUNT_FILE, cdoc)
 
     files: dict[str, dict[str, Any]] = {}
     tracks = midi.class_tracks(guitar_all, I.GUITAR_CLASSES)

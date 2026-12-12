@@ -210,6 +210,7 @@ width_ms_lo = 2.0              # clearly wide (the double): mid/side <= this (dB
 width_n_min = 6                # notes of each kind in a window
 tau = 0.4                      # best part posterior under this -> Unassigned
 track = false                  # M7b identity tracking (windows by stream continuity and repeats; E27 decides)
+channel_veto_db = 0.0          # E55: with amt.guitar_channels = "lr", a channel's note stays on its measured side at |ILD| >= this (0 = off)
 
 [views]                        # M7c: the Role and Player views next to the Part view (export tab/views/)
 players = 2                    # guitarists of the Player view (1-4)
