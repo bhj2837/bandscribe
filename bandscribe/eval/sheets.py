@@ -196,6 +196,9 @@ class Ours:
     guitar: list[tuple[float, int, str]]   # (onset_s, pitch, line), by onset
     bass: list[tuple[float, int, str]]
     quant_guitar: list[tuple[float, int]]  # (onset_s, pitch) in quant.json order: a tab note's uid indexes it
+    # E54: the notes in every part (``shared``: both channels heard them), (onset_s, pitch, line) - per_part counts
+    # them in each line, as the tab writes them into each part's track
+    guitar_shared: list[tuple[float, int, str]] = field(default_factory=list)
 
 
 def ours(job_dir: Path) -> Ours:
@@ -218,7 +221,9 @@ def ours(job_dir: Path) -> Ours:
 
     return Ours(Path(job_dir), dirs["quant"].name, dirs["grid"].name, TempoMap.from_dict(g), starts, acc,
                 notes("guitar_all"), notes("bass"),
-                [(float(n["onset_s"]), int(n["pitch"])) for n in Q.notes_of(q, "guitar_all")])
+                [(float(n["onset_s"]), int(n["pitch"])) for n in Q.notes_of(q, "guitar_all")],
+                sorted((float(n["onset_s"]), int(n["pitch"]), str(n.get("line")))
+                       for n in Q.notes_of(q, "guitar_all") if n.get("shared")))
 
 
 # ------------------------------------------------------------------------------------------------- scoring
@@ -312,7 +317,8 @@ def per_part(o: Ours, guitars: Sequence[Sequence[SheetBar]], offset_of: Callable
     """({sheet guitar: our line}, {sheet guitar: counts}) of the best-mean assignment."""
     lines = sorted({ln for _t, _p, ln in o.guitar if ln not in ("u", "None")})
     cand = list(lines) + [None] * max(0, len(GUITAR_PARTS) - len(lines))
-    by_line = {ln: [n for n in o.guitar if n[2] == ln] for ln in lines}
+    by_line = {ln: sorted([n for n in o.guitar if n[2] == ln] + [n for n in o.guitar_shared if n[2] != ln])
+               for ln in lines}
     best: tuple[float, dict[str, str | None], dict[str, Counts]] | None = None
     for perm in itertools.permutations(cand, len(GUITAR_PARTS)):
         res = {gk: bag_counts(o.tempo, [part], by_line.get(ln, []) if ln else [], offset_of)

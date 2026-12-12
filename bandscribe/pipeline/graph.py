@@ -96,22 +96,51 @@ def ancestors(name: str) -> set[str]:
     return seen
 
 
-def descendants(names: Iterable[str]) -> set[str]:
-    """``names`` and every stage downstream of them."""
+def descendants(names: Iterable[str], cfg: Any = None) -> set[str]:
+    """``names`` and every stage downstream of them (with ``cfg``: through its extra deps too)."""
     out = set(names)
     changed = True
     while changed:
         changed = False
-        for n, deps in DEPS.items():
+        for n, deps in deps_of(cfg).items():
             if n not in out and out.intersection(deps):
                 out.add(n)
                 changed = True
     return out
 
 
-def selected(until: str = DEFAULT_UNTIL) -> list[str]:
-    """Stage names needed for ``until``, in DAG order."""
-    want = ancestors(until)
+def extra_deps(cfg: Any) -> dict[str, tuple[str, ...]]:
+    """Deps a stage takes only under some settings (its ``STAGES`` entry's ``extra_deps(cfg)``): E54's
+    ``amt_gtr`` reads the stereo stem and the router's windows only with ``amt.guitar_channels = "lr"``, so the
+    default graph, and every default stage key, stays the same."""
+    if cfg is None:
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    for n, mod in PROVIDER.items():
+        fn = (_provider(mod).get(n) or {}).get("extra_deps")
+        extra = tuple(d for d in (fn(cfg) if fn else ()) if d not in DEPS[n])
+        if extra:
+            out[n] = extra
+    return out
+
+
+def deps_of(cfg: Any = None) -> dict[str, tuple[str, ...]]:
+    """Every stage's deps under ``cfg`` (``DEPS`` plus ``extra_deps``)."""
+    extra = extra_deps(cfg)
+    return {n: DEPS[n] + extra.get(n, ()) for n in NAMES}
+
+
+def selected(until: str = DEFAULT_UNTIL, cfg: Any = None) -> list[str]:
+    """Stage names needed for ``until``, in DAG order (with ``cfg``: its extra deps too)."""
+    check_name(until)
+    deps = deps_of(cfg)
+    want: set[str] = set()
+    todo = [until]
+    while todo:
+        n = todo.pop()
+        if n not in want:
+            want.add(n)
+            todo.extend(deps[n])
     return [n for n in NAMES if n in want]
 
 
@@ -150,12 +179,13 @@ def build_stages(cfg: Any, until: str = DEFAULT_UNTIL, *, with_models: bool = Fa
     with_models=True also evaluates each stage's ``models(cfg)`` (may raise ``bandscribe.models.ModelMissing``);
     the runner does that itself so it can report all missing models at once.
     """
-    names = selected(until)
+    names = selected(until, cfg)
     impls = implementations(names)
+    deps = deps_of(cfg)
     stages = []
     for n in names:
         impl = impls[n]
-        stages.append(Stage(name=n, deps=list(DEPS[n]), run=impl["run"], code_version=str(impl.get("code_version", "1")),
+        stages.append(Stage(name=n, deps=list(deps[n]), run=impl["run"], code_version=str(impl.get("code_version", "1")),
                             params=dict(impl["params"](cfg)), device=impl.get("device", "cpu"),
                             models=dict(impl["models"](cfg)) if with_models and impl.get("models") else {}))
     return stages

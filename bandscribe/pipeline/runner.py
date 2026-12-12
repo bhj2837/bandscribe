@@ -161,7 +161,7 @@ def _prepare(song_key: str, cfg: Any, until: str, force: Iterable[str], store: J
         raise ModelsMissing(errors)
 
     by_name = {s.name: s for s in stages}
-    forced = graph.descendants(force) if force else set()
+    forced = graph.descendants(force, cfg) if force else set()
     keys: dict[str, str | None] = {}
     items: list[RunPlanItem] = []
     for name in topo_order(stages):

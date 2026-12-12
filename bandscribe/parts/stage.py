@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from bandscribe import atomic
+from bandscribe.amt import channels as CH
 
 log = logging.getLogger(__name__)
 
@@ -99,14 +100,25 @@ def parts_song(notes: list[dict[str, Any]], sigs: list[dict[str, Any]], windows:
     if len(sigs) != len(notes):
         raise PartsStageError(f"음표별 스테레오 서명 수({len(sigs)})가 기타 음 수({len(notes)})와 다릅니다(버그)")
     k = int(params.get("k") or 0)
-    d = DZ.diarize(notes, sigs, windows, bar_of=bar_index(notes, bars), params=params.get("count"),
-                   k_force=k or None, tau=float(params.get("tau", 0.4)),
-                   tracking={} if params.get("track") else None, repeat=repeat)
+    run = dict(bar_of=bar_index(notes, bars), params=params.get("count"), tau=float(params.get("tau", 0.4)),
+               tracking={} if params.get("track") else None, repeat=repeat)
+    d = DZ.diarize(notes, sigs, windows, k_force=k or None, **run)
+    if any(n.get("side") in ("L", "R") for n in notes) and d["count"]["chosen"] >= 2:
+        # E54 (bandscribe.amt.channels): the part count stays the measured signatures' (a wide double's channels are
+        # one part: its notes sit near 0 dB ILD); once there are parts, a note one channel heard alone is on that
+        # channel's side, and a note both heard is in both parts (``shared`` below)
+        ds = DZ.diarize(notes, CH.side_sigs(notes, sigs), windows, k_force=k or d["count"]["chosen"], **run)
+        d = {**ds, "count": {**d["count"], "chosen": ds["count"]["chosen"],
+                             "reasons": list(d["count"].get("reasons") or []) + [
+                                 r for r in ds["count"].get("reasons") or [] if r not in (d["count"].get("reasons") or [])],
+                             "channels": True}}
     rep = TR.repeat_links(notes, bars, repeat)
     out_notes = []
+    split = len(d["lines"]) >= 2
     for n, s, nl, rp in zip(notes, sigs, d["note"], rep):
+        shared = bool(split and nl["line"] is not None and n.get("side") == "LR")
         out_notes.append({**n, "line": UNASSIGNED if nl["line"] is None else str(nl["line"]), "p": nl["p"],
-                          "amber": bool(nl["amber"]), "shared": False, "ild_db": s.get("ild_db"), "rep": rp})
+                          "amber": bool(nl["amber"]), "shared": shared, "ild_db": s.get("ild_db"), "rep": rp})
     lines = [{k_: ln[k_] for k_ in ("number", "name", "short", "role", "cls", "position", "notes", "bars", "key",
                                     "kind")} for ln in d["lines"]]
     return {"count": d["count"], "lines": lines, "windows": d["windows"], "notes": out_notes,

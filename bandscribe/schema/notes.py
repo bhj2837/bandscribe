@@ -35,6 +35,8 @@ class NoteEvent(_Model):
     amplitude: float | None = None  # Basic Pitch note amplitude
     confidence: Prob | None = None
     bend: PitchBend | None = None
+    # E54 (bandscribe.amt.channels): the guitar stem's channel that heard the note alone, or both (LR); None = mono
+    side: Literal["L", "R", "LR"] | None = None
 
     @model_validator(mode="after")
     def _check(self) -> NoteEvent:
@@ -69,6 +71,8 @@ class NoteSet(_Model):
     # Only parts of the view were transcribed (S3.5 presence windows): [[start_s, end_s], ...] in view time,
     # sorted and disjoint. Note times stay in view time. None = the whole view.
     segments: list[tuple[Seconds, Seconds]] | None = None
+    # E54: a guitar pass merged from the mono view and the stem's two channels (bandscribe.amt.channels report)
+    channels: dict[str, Any] | None = None
     notes: list[NoteEvent]
 
     @model_validator(mode="after")

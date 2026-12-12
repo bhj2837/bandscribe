@@ -228,6 +228,9 @@ class AmtCfg(_Section):
     guitar_null_seed: int = Field(0, ge=0)
     # E48 (experiment): the guitar pass alone on another model (amt.stage.GUITAR_MODELS; "" = amt.muscriptor_model).
     guitar_model: Literal["", "large"] = ""
+    # E54: mono = the guitar stem's mono view (default); lr = also its left and right channels apart, used in the
+    # router's R3 windows (bandscribe.amt.channels). On, amt_gtr also depends on sep and router.
+    guitar_channels: Literal["mono", "lr"] = "mono"
     bp_onset_threshold: float = Field(0.6, gt=0.0, lt=1.0)  # E23 (2026-10-03) tuned these three
     bp_frame_threshold: float = Field(0.4, gt=0.0, lt=1.0)
     # Shortest KEPT note in frames (1 frame = 256/22050 s = 11.61 ms); the worker passes frames - 1 to Basic

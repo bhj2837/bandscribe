@@ -40,6 +40,7 @@ from typing import Any
 
 from bandscribe import atomic, models, paths, vram
 from bandscribe.amt import cache as amt_cache
+from bandscribe.amt import channels as CH
 from bandscribe.amt import instruments as I
 from bandscribe.amt import presence as P
 from bandscribe.amt import silence as SG
@@ -84,6 +85,7 @@ AMT_DEFAULTS: dict[str, Any] = {
     "amt.guitar_cfg_coef": 0.0,
     "amt.guitar_null_seed": 0,
     "amt.guitar_model": "",  # E48
+    "amt.guitar_channels": "mono",  # E54
     "amt.bp_onset_threshold": 0.6,  # E23 2026-10-03
     "amt.bp_frame_threshold": 0.4,
     "amt.bp_min_note_frames": 7,
@@ -321,7 +323,24 @@ def amt_gtr_params(cfg: Any) -> dict[str, Any]:
     model = str(amt_value(cfg, "amt.guitar_model"))
     if model:  # E48
         params.update(GUITAR_MODELS[model])
+    channels = str(amt_value(cfg, "amt.guitar_channels"))
+    if channels not in CH.MODES:
+        raise ConfigError(f"amt.guitar_channels 는 {' | '.join(CH.MODES)} 중 하나여야 합니다 (입력값: {channels!r})")
+    if channels != "mono":  # E54: written only when on, so the default stage key stays the same
+        if view != "guitar_mono" or seed:
+            raise ConfigError("amt.guitar_channels = \"lr\" 는 amt.guitar_view = \"guitar_mono\" 이고 "
+                              "amt.guitar_null_seed 를 쓰지 않을 때만 씁니다.")
+        params["channels"] = {"mode": channels, "gate_labels": list(CH.GATE_LABELS), "match_s": CH.MATCH_S,
+                              "collapse": {"min_notes": CH.COLLAPSE_MIN_NOTES, "short_s": CH.SHORT_S,
+                                           "short_share": CH.COLLAPSE_SHORT_SHARE, "ratio": CH.COLLAPSE_RATIO,
+                                           "extra_per_s": CH.COLLAPSE_EXTRA_PER_S}}
     return params
+
+
+def amt_gtr_extra_deps(cfg: Any) -> tuple[str, ...]:
+    """Deps ``amt_gtr`` takes only with ``amt.guitar_channels = "lr"`` (E54): the stereo stem (``sep``) and the
+    windows' labels (``router``). Off, the stage keeps its deps and so its key."""
+    return ("sep", "router") if str(amt_value(cfg, "amt.guitar_channels")) == "lr" else ()
 
 
 def ms_models(cfg: Any) -> dict[str, str]:
@@ -654,6 +673,21 @@ def run_amt_gtr(ctx: Any) -> None:
         null = write_null_view(Path(wav), int(params["null_seed"]), Path(ctx.out_dir) / "_worker" / "null_view.wav")
         wav, sha = null, audio.pcm_sha256(null)
     todo = [{"id": vid, "wav": wav, "pcm_sha256": sha, "instruments": mask}]
+    chp = params.get("channels") or {}
+    lr = chp.get("mode") == "lr"
+    windows: list[dict[str, Any]] = []
+    if lr:
+        windows = atomic.read_json(Path(ctx.dep_dirs["router"]) / "router.json").get("windows") or []
+        gate = set(chp.get("gate_labels") or CH.GATE_LABELS)
+        if not any(w.get("label") in gate for w in windows):  # nothing panned apart: the channels would go unused
+            atomic.write_json(Path(ctx.out_dir) / CHANNELS_FILE,
+                              {"format": CH.FORMAT, "mode": "lr", "gate_labels": sorted(gate), "skipped": "no_gated_window",
+                               "lr_windows": 0, "gated_windows": 0})
+            lr = False
+    ch_wavs: list[Path] = []
+    if lr:  # E54: the stem's two channels as two more mono views (bandscribe.amt.channels)
+        todo += channel_views(Path(ctx.dep_dirs["sep"]) / "stems" / "guitar.wav", Path(ctx.out_dir) / "_worker", mask)
+        ch_wavs = [Path(v["wav"]) for v in todo[1:]]
     cache = amt_cache.AmtCache(amt_cache.job_cache_root(ctx.store, ctx.song_key))
     try:
         raws, info = transcribe_views_ms(todo, params, ctx.config, work_dir=Path(ctx.out_dir) / "_worker",
@@ -662,7 +696,56 @@ def run_amt_gtr(ctx: Any) -> None:
     finally:
         if null is not None:
             null.unlink(missing_ok=True)
-    _write_ms_outputs(ctx, raws, params, info)
+        for w in ch_wavs:
+            w.unlink(missing_ok=True)
+    if not lr:
+        _write_ms_outputs(ctx, raws, params, info)
+        return
+    merged, report = merge_channels(raws, params, windows)
+    out_dir = Path(ctx.out_dir)
+    for ch in CHANNELS:  # the channels' own notes (latency applied), for a look and for G0
+        atomic.write_json(out_dir / "channels" / f"{ch}.json", apply_latency(raws[ch], params["latency_s"]))
+    _write_ms_outputs(ctx, {vid: merged}, params, info)
+    atomic.write_json(out_dir / CHANNELS_FILE, report)
+    log.info("amt_gtr: 좌우 채널 전사 - R3 창 %d개 중 %d개(%.0f s)에 썼습니다, 무너진 창 %d개는 모노로; 음 L %d, R %d, "
+             "양쪽 %d, 모노 %d", report["gated_windows"], report["lr_windows"], report["lr_s"],
+             report["collapsed_windows"], report["notes"]["L"], report["notes"]["R"], report["notes"]["LR"],
+             report["notes"]["mono_kept"])
+
+
+CHANNELS = ("guitar_L", "guitar_R")
+CHANNELS_FILE = "channels.json"
+
+
+def channel_views(stem: Path, work: Path, mask: list[str]) -> list[dict[str, Any]]:
+    """The stereo guitar stem's left and right channels as mono views (E53's ``write_mono_f32`` of each column)."""
+    import soundfile as sf
+
+    from bandscribe.amt.reftx import write_mono_f32
+
+    x, sr = sf.read(str(stem), dtype="float32", always_2d=True)
+    if x.shape[1] < 2:
+        raise AmtStageError(f"기타 스템이 스테레오가 아닙니다({stem}): 좌우 채널 전사를 할 수 없습니다.")
+    work.mkdir(parents=True, exist_ok=True)
+    out = []
+    for k, vid in enumerate(CHANNELS):
+        w = work / f"{vid}.wav"
+        sha = write_mono_f32(w, x[:, k], sr)
+        out.append({"id": vid, "wav": w, "pcm_sha256": sha, "instruments": mask})
+    return out
+
+
+def merge_channels(raws: Mapping[str, dict], params: Mapping[str, Any], windows: list[dict[str, Any]]
+                   ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(the merged raw NoteSet in the mono view's name, report): ``channels.merge`` of the three views' notes, times
+    before the latency (``_write_ms_outputs`` applies it once to the merged doc)."""
+    vid = params["guitar_view"]
+    mono = raws[vid]
+    notes, report = CH.merge(mono.get("notes") or [], raws[CHANNELS[0]].get("notes") or [],
+                             raws[CHANNELS[1]].get("notes") or [], windows,
+                             tuple((params.get("channels") or {}).get("gate_labels") or CH.GATE_LABELS))
+    doc = {**mono, "notes": notes, "channels": {k: v for k, v in report.items() if k != "windows"}}
+    return doc, report
 
 
 NULL_RMS_DBFS = -90.0  # the distractor run's decoder null (bandscribe.eval.distractors.NULL_RMS_DBFS)
@@ -1049,7 +1132,8 @@ STAGES: dict[str, dict] = {
     "amt_bp": {"run": run_amt_bp, "code_version": "1", "params": bp_params, "device": "cpu", "models": bp_models},
     "instr": {"run": run_instr, "code_version": "4", "params": instr_params, "device": "cpu",
               "models": lambda cfg: {}},
-    "amt_gtr": {"run": run_amt_gtr, "code_version": "2", "params": amt_gtr_params, "device": "gpu",
+    # amt_gtr 2; E54 (2026-12-12): channels.json and channels/ with amt.guitar_channels = "lr" (key unchanged off)
+    "amt_gtr": {"run": run_amt_gtr, "code_version": "2", "extra_deps": amt_gtr_extra_deps, "params": amt_gtr_params, "device": "gpu",
                 "models": ms_models},
     "s35": {"run": run_s35, "code_version": "4", "params": lambda cfg: {}, "device": "cpu",
             "models": lambda cfg: {}},

@@ -139,6 +139,8 @@ class FakeMs:
                 t0 = segs[0][0] if segs else T0
                 notes = [dict(n, onset_s=round(n["onset_s"] - T0 + t0, 6), offset_s=round(n["offset_s"] - T0 + t0, 6))
                          for n in _notes(self.po_class, 60, 20)]
+            elif v["id"] in ("guitar_L", "guitar_R"):  # E54: each channel hears its own guitar
+                notes = _notes("distorted_electric_guitar", 40 if v["id"] == "guitar_L" else 64, 20)
             else:
                 classes = mask or list(I.GUITAR_CLASSES)
                 notes = _notes("distorted_electric_guitar", 52, 20)
@@ -687,3 +689,51 @@ def test_record_bp_model_is_idempotent(tmp_path, monkeypatch):
 def test_record_bp_model_without_env(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "BP310_PYTHON", tmp_path / "missing" / "python.exe")
     assert S.record_bp_model() is None
+
+
+def test_lr_channels_chain(job, monkeypatch):
+    """E54: with amt.guitar_channels = "lr", amt_gtr transcribes the stem's channels too and keeps them in the R3
+    windows only; notes passes each note's side on; a song without R3 windows skips the channels."""
+    from bandscribe import audio
+
+    monkeypatch.setattr(S, "bp310_python", lambda: job.root / "no-bp310" / "python.exe")
+    sep = job.root / "deps" / "sep"
+    (sep / "stems").mkdir(parents=True)
+    audio.write_f32(sep / "stems" / "guitar.wav", np.stack([np.linspace(-0.1, 0.1, 4410), np.zeros(4410)], 1)
+                    .astype(np.float32), 44100)
+    router = job.root / "deps" / "router"
+    router.mkdir(parents=True)
+    wins = [{"start_s": T0, "end_s": T0 + 2.0, "label": "R0"}, {"start_s": T0 + 2.0, "end_s": T0 + 16.0, "label": "R3"}]
+    atomic.write_json(router / "router.json", {"format": "bandscribe.router/1", "windows": wins})
+    job.deps.update(sep=sep, router=router)
+    cfg = _cfg(guitar_channels="lr")
+    d = dict(job.deps)
+    for stage, deps in (("amt_ms1", ("stems", "grid", "sections")), ("amt_bp", ("stems",)),
+                        ("instr", ("amt_ms1", "stems", "sections", "grid")),
+                        ("amt_gtr", ("stems", "instr", "sep", "router")),
+                        ("s35", ("instr", "vocal", "resid1", "amt_ms1", "amt_gtr", "amt_bp")),
+                        ("notes", ("amt_gtr", "amt_ms1", "amt_bp", "grid", "s35", "stems"))):
+        o = job.store.job_dir(SONG) / "stages" / stage / "lr"
+        S.STAGES[stage]["run"](_ctx(job, stage, o, {k: d[k] for k in deps}, cfg))
+        d[stage] = o
+    gtr_call = job.fake.calls[-1]
+    assert [v["id"] for v in gtr_call["views"]] == ["guitar_mono", "guitar_L", "guitar_R"]
+    assert not list((d["amt_gtr"] / "_worker").glob("guitar_*.wav"))  # the channel views are not kept
+    rep = atomic.read_json(d["amt_gtr"] / "channels.json")
+    assert rep["lr_windows"] == 1 and rep["notes"]["mono_kept"] == 8 and rep["notes"]["L"] == rep["notes"]["R"] == 12
+    raw = atomic.read_json(d["amt_gtr"] / "raw" / "guitar_mono__muscriptor.json")
+    assert raw["view"] == "guitar_mono" and raw["channels"]["mode"] == "lr"
+    assert abs(raw["notes"][0]["onset_s"] - (T0 - LAT)) < 1e-6  # the latency applied once
+    assert (d["amt_gtr"] / "channels" / "guitar_L.json").is_file()
+    g = atomic.read_json(d["notes"] / "guitar_all.json")["notes"]
+    assert {n.get("side") for n in g} == {None, "L", "R"} and len(g) == 32
+
+    # no R3 window: the channels are not transcribed, the output is the mono pass
+    atomic.write_json(router / "router.json", {"format": "bandscribe.router/1",
+                                               "windows": [{**w, "label": "R2"} for w in wins]})
+    n_calls = len(job.fake.calls)
+    o = job.store.job_dir(SONG) / "stages" / "amt_gtr" / "lr2"
+    S.STAGES["amt_gtr"]["run"](_ctx(job, "amt_gtr", o, {k: d[k] for k in ("stems", "instr", "sep", "router")}, cfg))
+    assert len(job.fake.calls) == n_calls  # the mono view came from the cache
+    assert atomic.read_json(o / "channels.json")["skipped"] == "no_gated_window"
+    assert "channels" not in atomic.read_json(o / "raw" / "guitar_mono__muscriptor.json")
