@@ -88,7 +88,7 @@ def tempo_question_due(items: list, cfg: Any) -> bool:
 
     if float(cfg.grid.tempo_bpm) > 0 or cfg.hints.tempo_confirmed:
         return False
-    below = graph.descendants({"grid"}) - {"grid"}
+    below = graph.descendants({"grid"}, cfg) - {"grid"}
     return (any(it.stage == "grid" for it in items)
             and any(it.stage in below and it.device == "gpu" and not it.cached for it in items))
 
@@ -382,7 +382,7 @@ def run_cmd(
         pre = forced & {"beats", "grid"}
         grid_dir = run_until("grid", cfg, pre)["grid"]
         if pre:  # done now; their descendants stay forced
-            forced = graph.descendants(forced) - {"beats", "grid"}
+            forced = graph.descendants(forced, cfg) - {"beats", "grid"}
         try:
             gdoc = json.loads((Path(grid_dir) / "grid.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):

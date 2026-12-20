@@ -436,7 +436,7 @@ def parts_with_k(base: Base, k: int) -> dict[str, Any]:
     rp = dep["sections"] / "repeat_map.json" if "sections" in dep else None
     repeat = atomic.read_json(rp) if rp is not None and rp.is_file() else None
     params = {**dict(m.get("params") or {}), "k": int(k)}
-    body = PS.parts_song(notes, sigs, windows, bars, params, repeat)
+    body = PS.parts_song(notes, sigs, windows, bars, params, repeat)  # a forced count: E55's mono count is not used
     base.k_cache[k] = body
     return body
 
@@ -452,7 +452,7 @@ def apply_parts_k(quant: dict[str, Any], body: Mapping[str, Any]) -> None:
         if 0 <= i < len(src):
             for key in ("line", "p", "amber"):
                 n[key] = src[i].get(key)
-            n["shared"] = False
+            n["shared"] = bool(src[i].get("shared"))  # E54: a note both channels heard stays in every part
     quant["parts"] = {"count": body.get("count"), "lines": body.get("lines") or []}
 
 

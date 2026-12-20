@@ -115,6 +115,7 @@ guitar_beam_size = 0                               # E21: the guitar pass alone 
 guitar_cfg_coef = 0.0                              # E21: ... and another CFG coefficient (0 = cfg_coef)
 guitar_null_seed = 0                               # E21 decoder null: guitar view + seeded -90 dBFS noise (0 = off)
 guitar_model = ""                                  # E48: the guitar pass alone on another model ("" = muscriptor_model) | large
+guitar_channels = "mono"                           # E54: mono | lr (the stem's L and R apart in R3 windows, bandscribe.amt.channels)
 bp_onset_threshold = 0.6                           # E23 (2026-10-03, EGDB dev argmax among frames 3-7) tunes these three
 bp_frame_threshold = 0.4
 bp_min_note_frames = 7                             # shortest KEPT note in frames (1 frame = 256/22050 s = 11.61 ms);
@@ -209,6 +210,7 @@ width_ms_lo = 2.0              # clearly wide (the double): mid/side <= this (dB
 width_n_min = 6                # notes of each kind in a window
 tau = 0.4                      # best part posterior under this -> Unassigned
 track = false                  # M7b identity tracking (windows by stream continuity and repeats; E27 decides)
+channel_veto_db = 0.0          # E55: with amt.guitar_channels = "lr", a channel's note stays on its measured side at |ILD| >= this (0 = off)
 
 [views]                        # M7c: the Role and Player views next to the Part view (export tab/views/)
 players = 2                    # guitarists of the Player view (1-4)
